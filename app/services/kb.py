@@ -16,6 +16,9 @@ KB_DIMENSIONS = 1536
 RRF_K = 60
 CANDIDATES = 40
 EF_SEARCH = 80
+SECTION_CHARS = 4000
+SECTION_REACH = 8
+SECTION_JOINER = "\n\n"
 
 _JOINERS = re.compile("[‌‍]")
 _BANGLA_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
@@ -277,6 +280,108 @@ LIMIT $7
 """
 
 
+SECTION_SQL = """
+SELECT c.doc_id, c.version, c.section_path, c.chunk_index, c.page_start, c.page_end, c.text
+FROM (
+    SELECT DISTINCT s.doc_id, s.version, s.section_path, g AS chunk_index
+    FROM unnest($2::text[], $3::integer[], $4::text[], $5::integer[])
+        AS s(doc_id, version, section_path, hit),
+        generate_series(s.hit - $6, s.hit + $6) AS g
+) w
+JOIN kb_chunks c ON c.tenant_id = $1 AND c.is_current AND c.doc_id = w.doc_id
+    AND c.version = w.version AND c.chunk_index = w.chunk_index
+    AND c.section_path = w.section_path
+"""
+
+
+def _section_key(row) -> tuple:
+    return (row["doc_id"], row["version"], row["section_path"])
+
+
+def _run(by_index: dict, hit: int, shown: set) -> List[dict]:
+    """The chunks around the hit whose chunk_index runs on without a gap or an already shown
+    chunk, so two sections that share a heading text are never joined."""
+    lo = hi = hit
+    while lo - 1 in by_index and lo - 1 not in shown:
+        lo -= 1
+    while hi + 1 in by_index and hi + 1 not in shown:
+        hi += 1
+    return [by_index[i] for i in range(lo, hi + 1)]
+
+
+def _nearest_window(chunks: List[dict], hit: int) -> List[dict]:
+    """Grows outwards from the hit, nearest chunk first, while the joined text fits; a side
+    stops at the first chunk that does not fit so the window stays contiguous."""
+    lo = hi = hit
+    size = len(chunks[hit]["text"])
+    for i in sorted(range(len(chunks)), key=lambda i: (abs(i - hit), i)):
+        if i not in (lo - 1, hi + 1):
+            continue
+        grown = size + len(SECTION_JOINER) + len(chunks[i]["text"])
+        if grown > SECTION_CHARS:
+            continue
+        size = grown
+        lo, hi = min(lo, i), max(hi, i)
+    return chunks[lo : hi + 1]
+
+
+def _merged(hit: dict, window: List[dict]) -> dict:
+    starts = [c["page_start"] for c in window if c["page_start"] is not None]
+    ends = [c["page_end"] for c in window if c["page_end"] is not None]
+    return {
+        **hit,
+        "text": SECTION_JOINER.join(c["text"] for c in window),
+        "page_start": min(starts) if starts else hit["page_start"],
+        "page_end": max(ends) if ends else hit["page_end"],
+    }
+
+
+async def _fetch_sections(conn, tenant_id: str, hits: List[dict]) -> dict:
+    titled = [hit for hit in hits if hit["section_path"]]
+    if not titled:
+        return {}
+    rows = await conn.fetch(
+        SECTION_SQL,
+        tenant_id,
+        [hit["doc_id"] for hit in titled],
+        [hit["version"] for hit in titled],
+        [hit["section_path"] for hit in titled],
+        [hit["chunk_index"] for hit in titled],
+        SECTION_REACH,
+    )
+    sections = {}
+    for row in rows:
+        sections.setdefault(_section_key(row), {})[row["chunk_index"]] = dict(row)
+    return sections
+
+
+async def _expand_sections(conn, tenant_id: str, rows, k: int) -> List[dict]:
+    """Walks the ranked hits, replacing each titled hit with the run of its section around it
+    (one query for all hits, capped near the hit). A hit whose chunk an earlier result already
+    showed is skipped, so no text comes back twice while other parts of a long section or
+    other row groups of a table still do."""
+    hits = [dict(row) for row in rows]
+    sections = await _fetch_sections(conn, tenant_id, hits)
+    shown = {}
+    results = []
+    for hit in hits:
+        if len(results) == k:
+            break
+        key = _section_key(hit)
+        chunks = sections.get(key, {}) if hit["section_path"] else {}
+        if hit["chunk_index"] not in chunks:
+            results.append(hit)
+            continue
+        done = shown.setdefault(key, set())
+        if hit["chunk_index"] in done:
+            continue
+        run = _run(chunks, hit["chunk_index"], done)
+        window = _nearest_window(run, hit["chunk_index"] - run[0]["chunk_index"])
+        done.update(c["chunk_index"] for c in window)
+        results.append(_merged(hit, window))
+    return results
+
+
 async def search(
     pool,
     embedder: Embedder,
@@ -285,6 +390,7 @@ async def search(
     k: int = 8,
     doc_types: Optional[List[str]] = None,
 ) -> List[dict]:
+    """Hybrid ranking, then one result per section with the section's other chunks merged in."""
     vector = _vector(await embedder.aembed_query(query))
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -297,6 +403,6 @@ async def search(
                 CANDIDATES,
                 doc_types or None,
                 RRF_K,
-                k,
+                max(k, CANDIDATES),
             )
-    return [dict(row) for row in rows]
+            return await _expand_sections(conn, tenant_id, rows, k)

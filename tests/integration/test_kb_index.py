@@ -206,3 +206,113 @@ def test_kb_routes_need_a_kb_token_naming_the_tenant():
         with pytest.raises(HTTPException) as error:
             kb_tenant(_request(user))
         assert error.value.status_code == 403
+
+
+SECTION = "Work From Home Policy › b) For employees down to Level-5"
+
+POLICY = [
+    chunk(0, "Employees must apply in writing to the General Manager before working from home.", SECTION, page=2),
+    chunk(1, "Approved requests are reviewed by HR every quarter.", SECTION, page=3),
+    chunk(2, "Annual leave is twenty days for permanent staff.", "c) Leave", page=4),
+]
+
+
+async def index_policy(pool, tenant, doc_id, chunks, doc_type="policy", version=1, activate=True):
+    await kb.upsert_chunks(pool, EMBEDDER, tenant, doc_id, version, "Work From Home Policy", doc_type, chunks)
+    if activate:
+        await kb.activate(pool, tenant, doc_id, version)
+
+
+async def test_a_section_split_across_chunks_comes_back_whole(pool):
+    await index_policy(pool, "bdren", "wfh", POLICY)
+    results = await kb.search(pool, EMBEDDER, "bdren", "reviewed by HR every quarter")
+    top = results[0]
+    assert top["section_path"] == SECTION
+    assert top["text"] == POLICY[0].text + "\n\n" + POLICY[1].text
+    assert (top["page_start"], top["page_end"]) == (2, 3)
+    assert top["chunk_index"] == 1
+    assert set(top) == {
+        "doc_id", "version", "chunk_index", "kind", "title", "doc_type",
+        "section_path", "page_start", "page_end", "text", "score",
+    }
+
+
+async def test_two_hits_in_one_section_return_it_once(pool):
+    await index_policy(pool, "bdren", "wfh", POLICY)
+    results = await kb.search(pool, EMBEDDER, "bdren", "employees apply General Manager reviewed HR quarter")
+    sections = [(r["doc_id"], r["section_path"]) for r in results]
+    assert sections.count(("wfh", SECTION)) == 1
+    assert len(sections) == len(set(sections))
+
+
+async def test_a_long_section_keeps_the_chunks_nearest_the_hit(pool, monkeypatch):
+    monkeypatch.setattr(kb, "SECTION_CHARS", 120)
+    body = [chunk(i, f"Filler paragraph number {i} " + "x" * 30, SECTION, page=i + 1) for i in range(6)]
+    body[3] = chunk(3, "Probation staff need the CEO signature.", SECTION, page=4)
+    await index_policy(pool, "bdren", "wfh", body)
+    results = await kb.search(pool, EMBEDDER, "bdren", "probation CEO signature", k=1)
+    assert len(results) == 1
+    assert results[0]["text"] == body[2].text + "\n\n" + body[3].text
+    assert (results[0]["page_start"], results[0]["page_end"]) == (3, 4)
+
+
+async def test_merging_keeps_doc_type_filter_and_tenant_isolation(pool):
+    await index_policy(pool, "bdren", "wfh", POLICY)
+    await index_policy(pool, "bdren", "memo", [chunk(0, "HR reviewed the quarter budget.", SECTION)], "notice")
+    await index_policy(pool, "du", "wfh", [chunk(0, "DU staff are reviewed by HR monthly.", SECTION, page=9)])
+
+    filtered = await kb.search(pool, EMBEDDER, "bdren", "reviewed by HR quarter", doc_types=["notice"])
+    assert [(r["doc_id"], r["text"]) for r in filtered] == [("memo", "HR reviewed the quarter budget.")]
+
+    other = await kb.search(pool, EMBEDDER, "du", "reviewed by HR quarter")
+    assert [(r["doc_id"], r["text"], r["page_start"]) for r in other] == [
+        ("wfh", "DU staff are reviewed by HR monthly.", 9)
+    ]
+
+
+async def test_an_unactivated_version_is_not_merged_in(pool):
+    await index_policy(pool, "bdren", "wfh", POLICY)
+    draft = [chunk(0, "Draft rule nobody approved yet.", SECTION, page=2)] + POLICY[1:]
+    await index_policy(pool, "bdren", "wfh", draft, version=2, activate=False)
+    results = await kb.search(pool, EMBEDDER, "bdren", "reviewed by HR every quarter")
+    top = results[0]
+    assert top["version"] == 1
+    assert "Draft rule" not in top["text"]
+    assert top["text"] == POLICY[0].text + "\n\n" + POLICY[1].text
+
+
+async def test_two_sections_with_the_same_heading_are_not_joined(pool):
+    notes = [
+        chunk(0, "Note: staff on probation cannot work from home.", "Note", page=1),
+        chunk(1, "Leave is approved by the line manager.", "Leave", page=2),
+        chunk(2, "Note: the canteen closes at three on Fridays.", "Note", page=5),
+    ]
+    await index_policy(pool, "bdren", "wfh", notes)
+    results = await kb.search(pool, EMBEDDER, "bdren", "note probation canteen Fridays")
+    notes_found = {
+        r["chunk_index"]: (r["text"], r["page_start"], r["page_end"])
+        for r in results
+        if r["section_path"] == "Note"
+    }
+    assert notes_found == {
+        0: (notes[0].text, 1, 1),
+        2: (notes[2].text, 5, 5),
+    }
+
+
+async def test_every_matching_row_group_of_a_long_table_comes_back(pool, monkeypatch):
+    monkeypatch.setattr(kb, "SECTION_CHARS", 60)
+    rows = [
+        "| General Manager | gm@bdren.net.bd |",
+        "| Service Desk | support@bdren.net.bd |",
+        "| Head of HR | hr@bdren.net.bd |",
+        "| Accounts | accounts@bdren.net.bd |",
+        "| Chief Executive Officer | ceo@bdren.net.bd |",
+    ]
+    table = [chunk(i, f"| Role | Email |\n{row}", "Team BdREN", kind="table") for i, row in enumerate(rows)]
+    await index_policy(pool, "bdren", "team", table, doc_type="directory")
+    results = await kb.search(pool, EMBEDDER, "bdren", "General Manager HR Chief Executive Officer email")
+    found = {r["chunk_index"] for r in results}
+    assert {0, 2, 4} <= found
+    texts = [r["text"] for r in results]
+    assert len(texts) == len(set(texts))
