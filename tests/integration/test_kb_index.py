@@ -6,6 +6,9 @@ import hashlib
 import math
 import re
 
+import asyncio
+import uuid
+
 import asyncpg
 import pytest
 from fastapi import HTTPException
@@ -78,7 +81,7 @@ async def pool(pg_dsn):
     pool = await asyncpg.create_pool(pg_dsn)
     async with pool.acquire() as conn:
         await kb.ensure_schema(conn)
-        await conn.execute("TRUNCATE kb_chunks")
+        await conn.execute("TRUNCATE kb.chunks")
     yield pool
     await pool.close()
 
@@ -110,10 +113,10 @@ async def test_an_institution_never_sees_another_institutions_chunks(pool):
         r["doc_id"] == "doc-9" for r in await kb.search(pool, EMBEDDER, "du", "NOC team email")
     )
     tables = await pool.fetch(
-        "SELECT tableoid::regclass::text AS part, count(*) FROM kb_chunks GROUP BY 1 ORDER BY 1"
+        "SELECT tableoid::regclass::text AS part, count(*) FROM kb.chunks GROUP BY 1 ORDER BY 1"
     )
     assert sorted(row["part"] for row in tables) == sorted(
-        [kb.partition_name("bdren"), kb.partition_name("du")]
+        [f"kb.{kb.partition_name('bdren')}", f"kb.{kb.partition_name('du')}"]
     )
 
 
@@ -128,19 +131,19 @@ async def test_a_new_version_is_hidden_until_activated_then_replaces_the_old(poo
     assert await kb.activate(pool, "bdren", "doc-1", 2) == 1
     after = await kb.search(pool, EMBEDDER, "bdren", "NOC email")
     assert {r["version"] for r in after} == {2}
-    assert await pool.fetchval("SELECT count(*) FROM kb_chunks WHERE version = 1") == 0
+    assert await pool.fetchval("SELECT count(*) FROM kb.chunks WHERE version = 1") == 0
 
 
 async def test_activating_a_version_with_no_chunks_changes_nothing(pool):
     await index(pool, "bdren", "doc-1", 1, DIRECTORY)
     assert await kb.activate(pool, "bdren", "doc-1", 7) == 0
-    assert await pool.fetchval("SELECT count(*) FROM kb_chunks WHERE is_current") == 3
+    assert await pool.fetchval("SELECT count(*) FROM kb.chunks WHERE is_current") == 3
 
 
 async def test_retried_uploads_overwrite_instead_of_duplicating(pool):
     await index(pool, "bdren", "doc-1", 1, DIRECTORY)
     await index(pool, "bdren", "doc-1", 1, DIRECTORY)
-    assert await pool.fetchval("SELECT count(*) FROM kb_chunks") == 3
+    assert await pool.fetchval("SELECT count(*) FROM kb.chunks") == 3
 
 
 async def test_removing_a_document_drops_its_chunks(pool):
@@ -153,7 +156,7 @@ async def test_search_uses_the_hnsw_index_at_realistic_size(pool):
     await index(pool, "bdren", "doc-1", 1, DIRECTORY)
     await pool.execute(
         """
-        INSERT INTO kb_chunks (tenant_id, doc_id, version, chunk_index, kind, title, doc_type,
+        INSERT INTO kb.chunks (tenant_id, doc_id, version, chunk_index, kind, title, doc_type,
             text, search_text, embedding, tsv, is_current)
         SELECT 'bdren', 'bulk', 1, n, 'text', 'Bulk', 'other', 'row ' || n, 'row ' || n,
             (SELECT array_agg(random())::real[] FROM generate_series(1, $1) WHERE n > 0)
@@ -163,10 +166,10 @@ async def test_search_uses_the_hnsw_index_at_realistic_size(pool):
         """,
         kb.KB_DIMENSIONS,
     )
-    await pool.execute("ANALYZE kb_chunks")
+    await pool.execute("ANALYZE kb.chunks")
     vector = kb._vector(await EMBEDDER.aembed_query("noc"))
     rows = await pool.fetch(
-        "EXPLAIN SELECT doc_id FROM kb_chunks WHERE tenant_id = 'bdren' AND is_current "
+        "EXPLAIN SELECT doc_id FROM kb.chunks WHERE tenant_id = 'bdren' AND is_current "
         f"ORDER BY embedding <=> '{vector}'::halfvec LIMIT 40"
     )
     plan = "\n".join(row[0] for row in rows)
@@ -176,10 +179,10 @@ async def test_search_uses_the_hnsw_index_at_realistic_size(pool):
 async def test_renaming_updates_title_type_and_keyword_match(pool):
     await index(pool, "bdren", "doc-1", 1, DIRECTORY)
     assert await kb.rename_document(pool, "bdren", "doc-1", "Operations directory", "notice") == 3
-    rows = await pool.fetch("SELECT DISTINCT title, doc_type FROM kb_chunks WHERE doc_id = 'doc-1'")
+    rows = await pool.fetch("SELECT DISTINCT title, doc_type FROM kb.chunks WHERE doc_id = 'doc-1'")
     assert [(r["title"], r["doc_type"]) for r in rows] == [("Operations directory", "notice")]
     found = await pool.fetchval(
-        "SELECT count(*) FROM kb_chunks WHERE doc_id = 'doc-1' AND tsv @@ to_tsquery('simple', 'operations')"
+        "SELECT count(*) FROM kb.chunks WHERE doc_id = 'doc-1' AND tsv @@ to_tsquery('simple', 'operations')"
     )
     assert found == 3
     assert await kb.rename_document(pool, "du", "doc-1", "Not theirs", None) == 0
@@ -316,3 +319,95 @@ async def test_every_matching_row_group_of_a_long_table_comes_back(pool, monkeyp
     assert {0, 2, 4} <= found
     texts = [r["text"] for r in results]
     assert len(texts) == len(set(texts))
+
+
+async def fresh_database(pg_dsn):
+    """A new, empty database in the test container, as on a first production boot."""
+    name = "kb_" + uuid.uuid4().hex[:12]
+    admin = await asyncpg.connect(pg_dsn)
+    await admin.execute(f"CREATE DATABASE {name}")
+    await admin.close()
+    return pg_dsn.rsplit("/", 1)[0] + "/" + name
+
+
+async def test_the_index_lives_in_its_own_schema_apart_from_file_search(pool):
+    await index(pool, "bdren", "doc-1", 1, DIRECTORY)
+    tables = await pool.fetch(
+        "SELECT table_schema, table_name FROM information_schema.tables "
+        "WHERE table_name LIKE '%chunks%' ORDER BY 2"
+    )
+    assert {row["table_schema"] for row in tables} == {"kb"}
+    assert await pool.fetchval("SELECT to_regclass('public.kb_chunks')") is None
+
+
+async def test_concurrent_startups_on_an_empty_database_all_succeed(pg_dsn):
+    dsn = await fresh_database(pg_dsn)
+    conns = [await asyncpg.connect(dsn) for _ in range(4)]
+    try:
+        await asyncio.gather(*(kb.ensure_schema(conn) for conn in conns))
+        assert await conns[0].fetchval("SELECT to_regclass('kb.chunks')::text") == "kb.chunks"
+    finally:
+        await asyncio.gather(*(conn.close() for conn in conns))
+
+
+async def test_concurrent_first_uploads_of_one_institution_create_one_partition(pg_dsn):
+    dsn = await fresh_database(pg_dsn)
+    pool = await asyncpg.create_pool(dsn, min_size=4, max_size=4)
+    try:
+        async with pool.acquire() as conn:
+            await kb.ensure_schema(conn)
+        await asyncio.gather(
+            *(
+                kb.upsert_chunks(pool, EMBEDDER, "new-uni", f"doc-{n}", 1, "T", "policy", DIRECTORY)
+                for n in range(4)
+            )
+        )
+        partitions = await pool.fetch(
+            "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+            "WHERE i.inhparent = 'kb.chunks'::regclass"
+        )
+        assert [row["relname"] for row in partitions] == [kb.partition_name("new-uni")]
+        assert await pool.fetchval("SELECT count(*) FROM kb.chunks") == 4 * len(DIRECTORY)
+    finally:
+        await pool.close()
+
+
+LEGACY_SQL = kb.SCHEMA_SQL.replace("CREATE SCHEMA IF NOT EXISTS kb;", "").replace(
+    "kb.chunks", "kb_chunks"
+)
+
+
+async def test_an_index_built_before_the_schema_moves_with_its_rows(pg_dsn):
+    dsn = await fresh_database(pg_dsn)
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(LEGACY_SQL)
+        old = "kb_chunks_" + kb.partition_name("bdren")[len("chunks_") :]
+        await conn.execute(f"CREATE TABLE {old} PARTITION OF kb_chunks FOR VALUES IN ('bdren')")
+        vector = "[" + ",".join(["0.1"] * kb.KB_DIMENSIONS) + "]"
+        await conn.execute(
+            "INSERT INTO kb_chunks (tenant_id, doc_id, version, chunk_index, kind, title, doc_type,"
+            " text, search_text, embedding, tsv, is_current) VALUES ('bdren', 'doc-1', 1, 0,"
+            " 'text', 'Leave policy', 'policy', 'Annual leave is twenty days',"
+            " 'annual leave is twenty days', $1::halfvec, to_tsvector('simple', 'leave'), true)",
+            vector,
+        )
+
+        await kb.ensure_schema(conn)
+        await kb.ensure_schema(conn)
+
+        assert await conn.fetchval("SELECT to_regclass('public.kb_chunks')") is None
+        assert await conn.fetchval("SELECT count(*) FROM kb.chunks WHERE tenant_id = 'bdren'") == 1
+        part = await conn.fetchval("SELECT tableoid::regclass::text FROM kb.chunks")
+        assert part == f"kb.{kb.partition_name('bdren')}"
+        indexes = await conn.fetch(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'kb' AND tablename = 'chunks'"
+        )
+        assert sorted(row["indexname"] for row in indexes) == [
+            "kb_chunks_embedding_hnsw",
+            "kb_chunks_pkey",
+            "kb_chunks_trgm",
+            "kb_chunks_tsv",
+        ]
+    finally:
+        await conn.close()

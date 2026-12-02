@@ -1,6 +1,11 @@
 # app/services/kb.py
 """Institution knowledge base index: one table partitioned by tenant, searched hybrid.
 
+Everything lives in its own Postgres schema, ``kb``, apart from file search's tables in
+``public``: names cannot clash, and the index can be dumped or dropped on its own
+(``pg_dump -n kb``, ``DROP SCHEMA kb CASCADE``). The ``vector`` and ``pg_trgm`` extensions stay
+in ``public``, where file search already has ``vector``.
+
 Synapse's ingestion worker parses and chunks documents; this module only embeds the chunks
 it is given, stores them per tenant, flips which version is searchable, and answers queries.
 The tenant always comes from the caller's signed claim (see ``app/routes/kb_routes.py``).
@@ -48,8 +53,19 @@ def fold(text: str) -> str:
     return text.lower()
 
 
+SCHEMA = "kb"
+TABLE = f"{SCHEMA}.chunks"
+_LEGACY_TABLE = "public.kb_chunks"
+_LEGACY_PREFIX = "kb_chunks_"
+# One advisory lock key for all knowledge base DDL: the schema at startup and each new
+# tenant partition. Two workers (or two processes) creating the same object at once would
+# otherwise fail with a duplicate-name error.
+_DDL_LOCK = "SELECT pg_advisory_xact_lock(hashtext('kb_ddl'))"
+
+
 def partition_name(tenant_id: str) -> str:
-    return "kb_chunks_" + hashlib.sha1(tenant_id.encode("utf-8")).hexdigest()[:16]
+    """The tenant's partition, unqualified; it lives in ``SCHEMA``."""
+    return "chunks_" + hashlib.sha1(tenant_id.encode("utf-8")).hexdigest()[:16]
 
 
 def _vector(values: Sequence[float]) -> str:
@@ -64,7 +80,8 @@ def _vector(values: Sequence[float]) -> str:
 SCHEMA_SQL = f"""
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE TABLE IF NOT EXISTS kb_chunks (
+CREATE SCHEMA IF NOT EXISTS {SCHEMA};
+CREATE TABLE IF NOT EXISTS {TABLE} (
     tenant_id    text        NOT NULL,
     doc_id       text        NOT NULL,
     version      integer     NOT NULL,
@@ -83,26 +100,61 @@ CREATE TABLE IF NOT EXISTS kb_chunks (
     created_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, doc_id, version, chunk_index)
 ) PARTITION BY LIST (tenant_id);
-CREATE INDEX IF NOT EXISTS kb_chunks_embedding_hnsw ON kb_chunks
+CREATE INDEX IF NOT EXISTS kb_chunks_embedding_hnsw ON {TABLE}
     USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)
     WHERE is_current;
-CREATE INDEX IF NOT EXISTS kb_chunks_tsv ON kb_chunks USING gin (tsv) WHERE is_current;
-CREATE INDEX IF NOT EXISTS kb_chunks_trgm ON kb_chunks
+CREATE INDEX IF NOT EXISTS kb_chunks_tsv ON {TABLE} USING gin (tsv) WHERE is_current;
+CREATE INDEX IF NOT EXISTS kb_chunks_trgm ON {TABLE}
     USING gin (search_text gin_trgm_ops) WHERE is_current;
 """
 
 
+async def _move_legacy_table(conn) -> None:
+    """Moves an index built before the ``kb`` schema (``public.kb_chunks`` and its
+    ``public.kb_chunks_<hash>`` partitions) into ``kb``, keeping its rows and indexes. Index
+    names move with their tables, which is why ``SCHEMA_SQL`` keeps the ``kb_chunks_`` names."""
+    moving = await conn.fetchval(
+        "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NULL", _LEGACY_TABLE, TABLE
+    )
+    if not moving:
+        return
+    await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
+    partitions = await conn.fetch(
+        "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+        "WHERE i.inhparent = $1::regclass",
+        _LEGACY_TABLE,
+    )
+    for row in partitions:
+        old = row["relname"]
+        await conn.execute(f'ALTER TABLE public."{old}" SET SCHEMA {SCHEMA}')
+        if old.startswith(_LEGACY_PREFIX):
+            new = "chunks_" + old[len(_LEGACY_PREFIX) :]
+            await conn.execute(f'ALTER TABLE {SCHEMA}."{old}" RENAME TO "{new}"')
+    await conn.execute(f"ALTER TABLE {_LEGACY_TABLE} SET SCHEMA {SCHEMA}")
+    await conn.execute(f"ALTER TABLE {SCHEMA}.kb_chunks RENAME TO chunks")
+
+
 async def ensure_schema(conn) -> None:
-    await conn.execute(SCHEMA_SQL)
+    """Creates (or moves) the index. Safe to run from several processes at once."""
+    async with conn.transaction():
+        await conn.execute(_DDL_LOCK)
+        await _move_legacy_table(conn)
+        await conn.execute(SCHEMA_SQL)
 
 
 async def ensure_partition(conn, tenant_id: str) -> None:
-    """Indexes declared on the parent are created on each new partition by Postgres."""
+    """Creates the tenant's partition on its first upload. Indexes declared on the parent are
+    created on it by Postgres. The lock is only taken when the partition is missing."""
     name = partition_name(tenant_id)
+    if await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", f"{SCHEMA}.{name}"):
+        return
     literal = tenant_id.replace("'", "''")
-    await conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {name} PARTITION OF kb_chunks FOR VALUES IN ('{literal}')"
-    )
+    async with conn.transaction():
+        await conn.execute(_DDL_LOCK)
+        await conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {SCHEMA}.{name} PARTITION OF {TABLE} "
+            f"FOR VALUES IN ('{literal}')"
+        )
 
 
 async def upsert_chunks(
@@ -141,7 +193,7 @@ async def upsert_chunks(
         await ensure_partition(conn, tenant_id)
         await conn.executemany(
             """
-            INSERT INTO kb_chunks (tenant_id, doc_id, version, chunk_index, kind, title,
+            INSERT INTO kb.chunks (tenant_id, doc_id, version, chunk_index, kind, title,
                 doc_type, section_path, page_start, page_end, text, search_text, embedding, tsv)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::halfvec,
                 setweight(to_tsvector('simple', $14), 'A')
@@ -163,7 +215,7 @@ async def activate(pool, tenant_id: str, doc_id: str, version: int) -> int:
     async with pool.acquire() as conn:
         async with conn.transaction():
             count = await conn.fetchval(
-                "SELECT count(*) FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2 AND version = $3",
+                "SELECT count(*) FROM kb.chunks WHERE tenant_id = $1 AND doc_id = $2 AND version = $3",
                 tenant_id,
                 doc_id,
                 version,
@@ -171,13 +223,13 @@ async def activate(pool, tenant_id: str, doc_id: str, version: int) -> int:
             if not count:
                 return 0
             await conn.execute(
-                "DELETE FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2 AND version <> $3",
+                "DELETE FROM kb.chunks WHERE tenant_id = $1 AND doc_id = $2 AND version <> $3",
                 tenant_id,
                 doc_id,
                 version,
             )
             await conn.execute(
-                "UPDATE kb_chunks SET is_current = true WHERE tenant_id = $1 AND doc_id = $2",
+                "UPDATE kb.chunks SET is_current = true WHERE tenant_id = $1 AND doc_id = $2",
                 tenant_id,
                 doc_id,
             )
@@ -188,7 +240,7 @@ async def list_document_ids(pool, tenant_id: str) -> List[str]:
     """Every document this tenant has chunks for, current or not, for reconciliation."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT DISTINCT doc_id FROM kb_chunks WHERE tenant_id = $1 ORDER BY doc_id", tenant_id
+            "SELECT DISTINCT doc_id FROM kb.chunks WHERE tenant_id = $1 ORDER BY doc_id", tenant_id
         )
     return [row["doc_id"] for row in rows]
 
@@ -196,7 +248,7 @@ async def list_document_ids(pool, tenant_id: str) -> List[str]:
 async def remove_document(pool, tenant_id: str, doc_id: str) -> int:
     async with pool.acquire() as conn:
         result = await conn.execute(
-            "DELETE FROM kb_chunks WHERE tenant_id = $1 AND doc_id = $2", tenant_id, doc_id
+            "DELETE FROM kb.chunks WHERE tenant_id = $1 AND doc_id = $2", tenant_id, doc_id
         )
     return int(result.split()[-1])
 
@@ -209,7 +261,7 @@ async def rename_document(
     async with pool.acquire() as conn:
         async with conn.transaction():
             rows = await conn.fetch(
-                "SELECT version, chunk_index, title, section_path FROM kb_chunks "
+                "SELECT version, chunk_index, title, section_path FROM kb.chunks "
                 "WHERE tenant_id = $1 AND doc_id = $2",
                 tenant_id,
                 doc_id,
@@ -228,7 +280,7 @@ async def rename_document(
             ]
             await conn.executemany(
                 """
-                UPDATE kb_chunks SET title = $5, doc_type = COALESCE($6, doc_type),
+                UPDATE kb.chunks SET title = $5, doc_type = COALESCE($6, doc_type),
                     tsv = setweight(to_tsvector('simple', $7), 'A')
                         || setweight(to_tsvector('simple', search_text), 'D')
                 WHERE tenant_id = $1 AND doc_id = $2 AND version = $3 AND chunk_index = $4
@@ -242,7 +294,7 @@ SEARCH_SQL = """
 WITH vec AS (
     SELECT doc_id, version, chunk_index,
            row_number() OVER (ORDER BY embedding <=> $2::halfvec) AS r
-    FROM kb_chunks
+    FROM kb.chunks
     WHERE tenant_id = $1 AND is_current AND ($5::text[] IS NULL OR doc_type = ANY($5))
     ORDER BY embedding <=> $2::halfvec
     LIMIT $4
@@ -250,7 +302,7 @@ WITH vec AS (
 kw AS (
     SELECT doc_id, version, chunk_index,
            row_number() OVER (ORDER BY ts_rank_cd(tsv, q) DESC) AS r
-    FROM kb_chunks, websearch_to_tsquery('simple', $3) AS q
+    FROM kb.chunks, websearch_to_tsquery('simple', $3) AS q
     WHERE tenant_id = $1 AND is_current AND tsv @@ q
       AND ($5::text[] IS NULL OR doc_type = ANY($5))
     ORDER BY ts_rank_cd(tsv, q) DESC
@@ -259,7 +311,7 @@ kw AS (
 tri AS (
     SELECT doc_id, version, chunk_index,
            row_number() OVER (ORDER BY word_similarity($3, search_text) DESC) AS r
-    FROM kb_chunks
+    FROM kb.chunks
     WHERE tenant_id = $1 AND is_current AND $3 <% search_text
       AND ($5::text[] IS NULL OR doc_type = ANY($5))
     ORDER BY word_similarity($3, search_text) DESC
@@ -273,7 +325,7 @@ fused AS (
 SELECT c.doc_id, c.version, c.chunk_index, c.kind, c.title, c.doc_type, c.section_path,
        c.page_start, c.page_end, c.text, f.score
 FROM fused f
-JOIN kb_chunks c ON c.tenant_id = $1 AND c.doc_id = f.doc_id
+JOIN kb.chunks c ON c.tenant_id = $1 AND c.doc_id = f.doc_id
     AND c.version = f.version AND c.chunk_index = f.chunk_index
 ORDER BY f.score DESC
 LIMIT $7
@@ -288,7 +340,7 @@ FROM (
         AS s(doc_id, version, section_path, hit),
         generate_series(s.hit - $6, s.hit + $6) AS g
 ) w
-JOIN kb_chunks c ON c.tenant_id = $1 AND c.is_current AND c.doc_id = w.doc_id
+JOIN kb.chunks c ON c.tenant_id = $1 AND c.is_current AND c.doc_id = w.doc_id
     AND c.version = w.version AND c.chunk_index = w.chunk_index
     AND c.section_path = w.section_path
 """
