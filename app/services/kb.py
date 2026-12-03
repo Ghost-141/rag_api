@@ -72,7 +72,7 @@ def _vector(values: Sequence[float]) -> str:
     if len(values) != KB_DIMENSIONS:
         raise ValueError(
             f"Embedding has {len(values)} dimensions, expected {KB_DIMENSIONS}; "
-            "check that the embeddings provider honours KB_EMBEDDINGS_DIMENSIONS"
+            "check EMBEDDINGS_DIMENSIONS=1536 and that the embeddings model supports it"
         )
     return "[" + ",".join(repr(float(v)) for v in values) + "]"
 
